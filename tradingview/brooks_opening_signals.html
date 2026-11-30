@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Brooks 开单信号</title>
+<style>
+:root{color-scheme:light;font:15px system-ui,sans-serif;background:#edf2f1;color:#172e2b;--ink:#125e53;--line:#cfddda;--muted:#506962}
+*{box-sizing:border-box}main{max-width:1180px;margin:auto;padding:30px clamp(14px,4vw,42px)}
+header,.toolbar,.identity,.prices{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,.identity{justify-content:space-between}h1{font-size:clamp(24px,4vw,36px);margin:0}h2{font-size:19px;margin:18px 0 9px}p{margin:8px 0}a{color:var(--ink)}
+.toolbar{margin:19px 0 8px}label{display:flex;align-items:center;gap:6px}button,select,input{font:inherit;background:white;border:1px solid #a8bbb7;border-radius:6px;padding:7px;color:inherit}button{color:var(--ink);cursor:pointer}select{max-width:100%;min-width:85px}input{width:10em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:10px}.card,.empty{background:white;border:1px solid var(--line);border-radius:8px;padding:14px}.card h3{font-size:17px;margin:0}.meta,.hint,.empty{color:var(--muted);font-size:13px}.side{font-size:13px;font-weight:650;border-radius:4px;padding:3px 8px}.long{color:#116149;background:#e4f4ee}.short{color:#973c31;background:#fcf0ed}.prices{margin:11px 0}.prices span{color:var(--muted);font-size:13px;display:block}.prices strong{font-size:15px;font-variant-numeric:tabular-nums}.detail{display:inline-block;margin-top:7px}.older{font-variant-numeric:tabular-nums}.empty{grid-column:1/-1}
+</style>
+<main>
+  <header><h1>Brooks 开单信号</h1><a href="/alpha">山寨币异动观察</a></header>
+  <form class="toolbar" id="filters">
+    <label>查找币种 <input id="search" type="search" placeholder="代码或交易对"></label>
+    <label>市场 <select id="pair"><option value="">雷达自选</option></select></label>
+    <label>范围 <select id="days"><option value="1">24 小时 · 5 分钟</option><option value="3" selected>3 天 · 15 分钟</option><option value="7">7 天 · 30 分钟</option><option value="30">30 天 · 120 分钟</option></select></label>
+    <label>方向 <select id="direction"><option value="">全部</option><option value="1">做多</option><option value="-1">做空</option></select></label>
+    <button type="submit">刷新</button>
+  </form>
+  <p class="hint" id="status" role="status">正在读取已保存行情…</p>
+  <section aria-labelledby="candidateTitle"><h2 id="candidateTitle">开单候选</h2><div class="grid" id="rows"></div></section>
+  <section aria-labelledby="savedTitle"><h2 id="savedTitle">已保存计划</h2><div class="grid" id="plans"></div></section>
+</main>
+<script>
+const get=id=>document.getElementById(id);
+const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const price=new Intl.NumberFormat('en-US',{useGrouping:false,maximumSignificantDigits:10});
+const time=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Hong_Kong',dateStyle:'short',timeStyle:'short'});
+const daysByMinutes={5:1,15:3,30:7,120:30};
+const statuses={pending:'待触发',triggered:'已触价',target:'到目标',stop:'到保护',cancelled:'触发前失效',ambiguous:'同根顺序待核',gap:'开盘越过目标'};
+let snapshot=null, request=0;
+
+function detail(coin,at,days,side){
+  const query=new URLSearchParams({from:'brooks',days,brooks_at:at,side});
+  return '/coin#/coin/'+encodeURIComponent(coin)+'?'+query;
+}
+function card(title,side,meta,levels,link,label){
+  return `<article class="card"><div class="identity"><h3>${escape(title)}</h3>`+
+    `<span class="side ${side}">${side==='long'?'做多':'做空'}</span></div><p class="meta">${escape(meta)}</p>`+
+    '<div class="prices">'+levels.map(([key,p])=>`<div><span>${escape(key)}</span><strong>${escape(price.format(p))}</strong></div>`).join('')+'</div>'+
+    (link?`<a class="detail" href="${escape(link)}">${escape(label)}</a>`:'')+'</article>';
+}
+function savedPlans(){
+  try{
+    const plans=JSON.parse(localStorage.getItem('alpha:brooks-plans:v1')||'[]');
+    return Array.isArray(plans)?plans.filter(p=>p&&Object.hasOwn(statuses,p.status)&&
+      [p.signalAt,p.entry,p.stop,p.target].every(x=>Number.isFinite(x)&&x>0)):[];
+  }catch{return [];}
+}
+function draw(){
+  if(!snapshot)return;
+  const filter=get('direction').value;
+  const {rows,markets,selected,missing,interval_minutes:minute}=snapshot;
+  const visible=rows.filter(row=>!filter||row.direction===Number(filter));
+  get('status').textContent=selected.length?
+    `${selected.length} 个市场 · ${minute} 分钟已收盘 K 线 · ${visible.length} 个候选 · 香港时间${missing.length?' · '+missing.length+' 个市场暂无留存行情':''}`:
+    '请选择一个市场，或在异动观察页把币种加入自选。';
+  get('rows').innerHTML=visible.map(r=>{
+    const side=r.direction===1?'long':'short';
+    return card(r.pair,side,`${time.format(r.at)} · ${minute}m · ${r.kind}`,
+      [['停止入场参考',r.entry],['结构参考',r.boundary]],detail(r.coin,r.at,get('days').value,side),'核对 K 线并制定计划');
+  }).join('')||'<p class="empty">当前条件下暂无突破跟进或回测收回候选。</p>';
+  const byKey=new Map(markets.map(row=>[row.key,row]));
+  get('plans').innerHTML=savedPlans().map(p=>{
+    const market=byKey.get(p.market),side=p.side==='short'?'short':'long';
+    const seconds=p.interval/60_000,day=daysByMinutes[seconds];
+    return card(market?.pair||p.market,side,`${time.format(p.signalAt)} · ${seconds}m · ${statuses[p.status]}`,
+      [['入场',p.entry],['保护',p.stop],['目标',p.target]],market&&day?detail(market.coin,p.signalAt,day,side):null,'查看计划所在 K 线');
+  }).join('')||'<p class="empty">在候选对应的币种图上保存计划后，这里会显示最近已核对的状态。</p>';
+}
+function fillPairs(markets){
+  const select=get('pair'),previous=select.value,query=get('search').value.trim().toUpperCase();
+  const sorted=markets.filter(row=>row.pair===previous||[row.symbol,row.pair].some(value=>value.toUpperCase().includes(query)))
+    .sort((a,b)=>a.pair.localeCompare(b.pair));
+  select.replaceChildren(new Option('雷达自选',''),...sorted.map(row=>new Option(`${row.symbol} · ${row.pair}`,row.pair)));
+  select.value=previous;
+}
+async function refresh(){
+  const id=++request,params=new URLSearchParams({days:get('days').value});
+  if(get('pair').value)params.set('pair',get('pair').value);
+  try{
+    const response=await fetch('/api/brooks?'+params,{cache:'no-store'});
+    const data=await response.json();
+    if(id!==request)return;
+    if(!response.ok)throw Error(data.error||'读取失败');
+    snapshot=data;fillPairs(data.markets);draw();
+  }catch(error){if(id===request)get('status').textContent='暂时读不到 Brooks 信号。'+error.message;}
+}
+get('filters').onsubmit=event=>{event.preventDefault();refresh();};
+get('pair').onchange=refresh;
+get('days').onchange=refresh;
+get('direction').onchange=draw;
+get('search').oninput=()=>{if(snapshot)fillPairs(snapshot.markets);};
+window.addEventListener('storage',event=>{if(event.key==='alpha:brooks-plans:v1')draw();});
+refresh();setInterval(refresh,30000);
+</script>

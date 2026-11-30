@@ -154,6 +154,7 @@ main{max-width:1380px}.score-value{display:block;font-size:17px;font-weight:650;
 </head>
 <body><main>
 <header><h1 id="pageTitle">山寨币暴涨暴跌观察</h1>
+  <nav aria-label="Brooks 信号"><a href="/signals">Brooks 开单信号</a></nav>
   <nav class="signal-nav strategy-only" aria-label="监控页面"><a href="/">返回 PA／ICT／A2</a><a href="/#/marked">已标记信号</a></nav>
 </header>
 <p class="sub" id="feedStatus" role="status">正在读取币安现货与 Alpha 行情目录…</p>
@@ -1115,7 +1116,7 @@ const chartCategories=new Map([
 
 const brooksStorageKey='alpha:brooks-plans:v1';
 const brooksStatuses={pending:'待触发',triggered:'已触价',target:'到目标',stop:'到保护',cancelled:'触发前失效',ambiguous:'同根顺序待核',gap:'开盘越过目标'};
-let brooksContext=null, brooksDraft=null, brooksPicking=false, brooksActive=null;
+let brooksContext=null, brooksDraft=null, brooksPicking=false, brooksActive=null, brooksJump=null;
 
 function readBrooksPlans(){
   try{
@@ -1211,7 +1212,7 @@ function brooksDefaultEntry(){
   if(!brooksDraft)return;
   const side=get('brooksSide').value==='short'?-1:1;
   const price=side===1?brooksDraft.high:brooksDraft.low;
-  const places=brooksContext.data.chart.points.reduce((max,bar)=>Math.max(max,...[bar.open,bar.high,bar.low,bar.close].map(value=>{
+  const places=brooksContext.data.chart.points.filter(bar=>bar.time<=brooksDraft.time).reduce((max,bar)=>Math.max(max,...[bar.open,bar.high,bar.low,bar.close].map(value=>{
     const [part,exponent='0']=String(value).split('e');
     return (part.split('.')[1]?.length||0)-Number(exponent);
   })),0);
@@ -1234,6 +1235,21 @@ function redrawBrooks(focus){
   const {data,base}=brooksContext;
   showCandles(data.chart,data.market.quote,brooksChart(data,base));
   if(focus>=data.chart.actual_first_ms&&focus<=data.chart.actual_last_ms)resetChart(focus);
+}
+
+function openBrooksJump(){
+  if(!brooksJump)return;
+  const {at,side}=brooksJump;
+  brooksJump=null;
+  get('brooksPanel').open=true;
+  if(!candles.some(bar=>bar.time===at&&!bar.partial&&bar.trades>0)){
+    get('brooksFeedback').textContent='这根信号 K 已超出该周期的当前行情窗口。';return;
+  }
+  const prior=readBrooksPlans().find(p=>p.market===brooksContext.key&&p.interval===brooksContext.interval&&p.signalAt===at&&p.side===side);
+  if(prior){brooksActive=prior.id;redrawBrooks(at);return;}
+  resetChart(at);
+  candleFocus=at;get('brooksSide').value=side;
+  setBrooksPicking(true);selectBrooksCandle();drawCandles();
 }
 
 get('brooksPick').onclick=()=>{
@@ -1634,6 +1650,7 @@ function renderDetail(data,markers=categoryMarkers([],data.alerts)){
   const category=focus?chartCategories.get(focused.model):null;
   const events=category?[{at:focus,label:'所选'+category.label,color:category.color}]:[];
   showCandles(data.chart,row.quote,brooksChart(data,{events,markers,focus}));
+  openBrooksJump();
   get('chartSignal').textContent='跳到预警';
   get('chartCaption').textContent=`${data.chart.interval_minutes} 分钟 K 线 · 绿涨红跌 · 下方为成交额。拖动时间轴，滚轮或 ＋／− 缩放。较淡的 K 线仅含该周期内已保存的数据。`;
   const passed=Object.entries(row.conditions||{}).filter(([key,value])=>value&&(row.core_ready||['A','E'].includes(key))).map(([key])=>names[key]);
@@ -1820,7 +1837,7 @@ async function refreshDetail(interactive=false){
 }
 
 function route(){
-  let pair='', signal='', coin='', market='', origin='', alert='';
+  let pair='', signal='', coin='', market='', origin='', alert='', jump=null;
   try{
     const [path,query='']=(window.location?.hash||'').split('?',2);
     const match=/^#\/(market|signal|coin)\/([^/]+)$/.exec(path);
@@ -1831,12 +1848,17 @@ function route(){
       const params=new URLSearchParams(query);
       market=radarOnly||params.get('market')==='spot'?'spot':'perp';
       const from=params.get('from');
-      origin=!radarOnly&&(from==='signals'||from==='marked')?from:'alpha';
+      origin=from==='brooks'?'brooks':!radarOnly&&(from==='signals'||from==='marked')?from:'alpha';
+      const at=Number(params.get('brooks_at')), days=Number(params.get('days')), side=params.get('side');
+      if(origin==='brooks'&&Number.isSafeInteger(at)&&at>0&&[1,3,7,30].includes(days)&&['long','short'].includes(side)){
+        jump={at,days,side};
+      }
       signal=radarOnly?'':params.get('signal')||'';
       alert=params.get('alert')||'';
     }
   }catch(error){pair='';signal='';coin='';}
-  if(pair===selectedPair&&signal===selectedSignal&&coin===selectedCoin&&market===selectedMarket&&origin===detailOrigin&&alert===selectedAlert)return;
+  if(!jump&&pair===selectedPair&&signal===selectedSignal&&coin===selectedCoin&&market===selectedMarket&&origin===detailOrigin&&alert===selectedAlert)return;
+  brooksJump=jump;
   const sameCoin=Boolean(coin)&&coin===selectedCoin;
   const marketChanged=market!==selectedMarket||(!coin&&Boolean(signal)!==Boolean(selectedSignal));
   selectedPair=pair;selectedSignal=signal;selectedCoin=coin;selectedMarket=market;detailOrigin=origin;selectedAlert=alert;detailRevision++;
@@ -1845,11 +1867,11 @@ function route(){
   const detail=Boolean(pair||signal||coin);
   if(detail){
     const fromSignals=origin==='signals'||(!coin&&signal);
-    get('detailBack').href=origin==='marked'?'/#/marked':fromSignals?'/':'/alpha';
-    get('detailBack').textContent=origin==='marked'?'← 返回已标记信号':fromSignals?'← 返回 PA／ICT／A2 信号':'← 返回市场监测';
+    get('detailBack').href=origin==='brooks'?'/signals':origin==='marked'?'/#/marked':fromSignals?'/':'/alpha';
+    get('detailBack').textContent=origin==='brooks'?'← 返回 Brooks 信号':origin==='marked'?'← 返回已标记信号':fromSignals?'← 返回 PA／ICT／A2 信号':'← 返回市场监测';
   }
   if(sameCoin){
-    if(marketChanged)get('detailDays').value=market==='perp'?'1':'3';
+    if(jump||marketChanged)get('detailDays').value=jump?String(jump.days):market==='perp'?'1':'3';
     markSelectedRecord();
     refreshDetail(true);
     return;
@@ -1860,7 +1882,7 @@ function route(){
   get('pageTitle').textContent=detail?'币种行情':'山寨币暴涨暴跌观察';
   window.scrollTo?.(0,0);
   if(detail){
-    if(marketChanged)get('detailDays').value=market==='perp'||(!coin&&signal)?'1':'3';
+    if(jump||marketChanged)get('detailDays').value=jump?String(jump.days):market==='perp'||(!coin&&signal)?'1':'3';
     get('chartTitle').textContent=signal?'永续 K 线与成交量':'现货 K 线与成交额';
     get('analysisTitle').textContent=signal?'信号与跟踪记录':'当前判断与研究评分';
     get('levelsTitle').textContent=signal?'计划价位':'市场参考价位';
