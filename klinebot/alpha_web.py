@@ -13,8 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from .alpha_radar import AlphaRadar
-from .alt_monitor_core import ROOT, payload
-from .alpha_market_analysis import CHART_MINUTES
+from .alt_monitor_core import BAR_MS, ROOT, now_ms, payload
+from .alpha_market_analysis import CHART_MINUTES, chart_series
 from .brooks_setups import candidates
 from .alt_opportunity_market import DataUnavailable
 from .chain_replay import market_from_alpha, run_replay
@@ -22,6 +22,7 @@ from .chain_replay import market_from_alpha, run_replay
 
 PAGE = ROOT/'tradingview'/'alpha_market_radar.html'
 SIGNALS = ROOT/'tradingview'/'brooks_opening_signals.html'
+BROOKS_PLANS = ROOT/'tradingview'/'brooks_plans.js'
 
 
 class RadarHandler(BaseHTTPRequestHandler):
@@ -56,6 +57,9 @@ class RadarHandler(BaseHTTPRequestHandler):
         if url.path in ('/','/signals'):
             self.reply(SIGNALS.read_bytes(),'text/html; charset=utf-8')
             return
+        if url.path=='/assets/brooks_plans.js':
+            self.reply(BROOKS_PLANS.read_bytes(),'text/javascript; charset=utf-8')
+            return
         if url.path in ('/alpha','/coin'):
             page = PAGE.read_bytes().replace(b'<body>',b'<body data-radar-only="true">',1)
             self.reply(page,'text/html; charset=utf-8')
@@ -66,6 +70,9 @@ class RadarHandler(BaseHTTPRequestHandler):
                 return
             if url.path=='/api/brooks':
                 self.brooks_signals(url.query)
+                return
+            if url.path=='/api/brooks/candles':
+                self.brooks_candles(url.query)
                 return
             if url.path=='/api/alpha/chain':
                 self.chain_evidence(url.query)
@@ -127,6 +134,22 @@ class RadarHandler(BaseHTTPRequestHandler):
         rows.sort(key=lambda row:row['at'],reverse=True)
         self.json(dict(rows=rows[:200],markets=markets,selected=selected,missing=missing,
                        interval_minutes=CHART_MINUTES[days]))
+
+    def brooks_candles(self, query_string):
+        query = parse_qs(query_string,max_num_fields=3,strict_parsing=True)
+        if set(query)!={'pair','days','after'} or any(len(values)!=1 for values in query.values()):
+            raise ValueError('Brooks 行情请求无效')
+        pair, days, after = query['pair'][0], int(query['days'][0]), int(query['after'][0])
+        latest = now_ms()//BAR_MS*BAR_MS
+        if days not in CHART_MINUTES or not 0<after<=latest or after % BAR_MS:
+            raise ValueError('Brooks 行情区间无效')
+        with self.radar.lock:
+            market = self.radar.catalog.get(pair)
+        if market is None:
+            raise KeyError(pair)
+        last = min(latest,after+120*CHART_MINUTES[days]*60_000)
+        frame = self.radar.store.bars(market['key'],after+BAR_MS,last)
+        self.json(dict(points=chart_series(frame,days)['points']))
 
     def history_response(self, path, query_string):
         query = parse_qs(query_string,max_num_fields=5,strict_parsing=True)
