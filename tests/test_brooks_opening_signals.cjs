@@ -3,10 +3,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const html = fs.readFileSync('tradingview/alpha_market_radar.html', 'utf8');
-const logic = html.slice(html.indexOf('const brooksStorageKey='), html.indexOf('function brooksMarket('));
+const logic = fs.readFileSync('tradingview/brooks_plans.js', 'utf8');
 const context = vm.createContext({});
 const track = vm.runInContext(`${logic}\ntrackBrooksPlan`, context);
+assert.equal(vm.runInContext('brooksStatuses.pending',context),'等候开单');
+assert.equal(vm.runInContext('brooksStatuses.target',context),'已止盈');
+assert.equal(vm.runInContext('brooksStatuses.stop',context),'已止损');
+assert.equal(vm.runInContext('brooksStatuses.cancelled',context),'失效');
 const step = 300_000;
 const plan = {side: 'long', entry: 101, stop: 98, target: 106, status: 'pending', interval: step, checked: step};
 const bar = (at, open, high, low, extra={}) => ({time: at*step, open, high, low, trades: 1, ...extra});
@@ -33,4 +36,31 @@ const down = track(short,[bar(2,98,100,95),bar(3,95,96,93)]).plan;
 assert.equal(down.status,'target');
 assert.equal(down.fill,98);
 assert.equal(down.statusAt,3*step);
-console.log('PASS: Brooks stop entries, completed candles, range gaps and ambiguous order');
+
+async function testSeparateTrackingCursors(){
+  const page=fs.readFileSync('tradingview/brooks_opening_signals.html','utf8');
+  const tracking=page.slice(page.indexOf('function trackingKey('),page.indexOf('function fillPairs('));
+  const latest={...plan,id:'latest',market:'SPOT:BTCUSDT',signalAt:step*200,checked:step*200};
+  const older={...plan,id:'older',market:latest.market,signalAt:step};
+  const cursors=[];
+  let saved=[older,latest];
+  Object.assign(context,{
+    URLSearchParams,
+    localStorage:{getItem:()=>JSON.stringify(saved),setItem:(_,json)=>{saved=JSON.parse(json);}},
+    fetch: async url=>{
+      const after=Number(new URLSearchParams(url.split('?')[1]).get('after'));
+      cursors.push(after);
+      const points=after===latest.checked?[bar(201,100,107,99)]:[];
+      return {ok:true,json:async()=>({points})};
+    },
+    daysByMinutes:{5:1},request:1,drawPlans:()=>{},get:()=>({}),trackingNotes:new Map(),
+  });
+  await vm.runInContext(`${tracking}\ntrackSavedPlans([{key:'SPOT:BTCUSDT',pair:'BTCUSDT'}],1)`,context);
+  assert.deepEqual(cursors,[older.checked,latest.checked]);
+  assert.equal(saved[0].status,'pending');
+  assert.equal(saved[1].status,'target');
+}
+
+testSeparateTrackingCursors().then(()=>{
+  console.log('PASS: Brooks trigger/exit ordering and independent tracking cursors');
+}).catch(error=>{console.error(error);process.exitCode=1;});

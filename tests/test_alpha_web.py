@@ -13,6 +13,7 @@ from klinebot.alpha_market_analysis import book_evidence, market_flow
 from klinebot.alpha_radar import AlphaRadar, spot_catalog
 from klinebot.alpha_web import RadarHandler
 from klinebot.alt_monitor_core import BAR_MS, Store, parse_bar
+from klinebot.brooks_setups import candidates
 
 
 class WebRadarTests(unittest.TestCase):
@@ -68,6 +69,52 @@ class WebRadarTests(unittest.TestCase):
         RadarHandler.do_GET(request)
         request.send_error.assert_called_once_with(404)
         radar.snapshot.assert_not_called()
+
+    def test_brooks_follows_known_levels_without_using_future_candles(self):
+        def make(at, op, high, low, close, **extra):
+            return dict(time=at*BAR_MS, open=op, high=high, low=low, close=close, trades=1,
+                        partial=extra.get('partial',False),gap=extra.get('gap',False))
+        points = [make(1,9,10,8,9),make(2,9,12,9,11),make(3,11,11,9,10),
+                  make(4,10,13,10,12.5),make(5,12.5,14,12.1,13.5),make(6,12.1,13,11.9,12.9)]
+        rows = candidates(points,BAR_MS)
+        self.assertEqual([(r['at'],r['kind'],r['direction']) for r in rows],
+                         [(6*BAR_MS,'回测收回',1),(5*BAR_MS,'突破跟进',1)])
+        self.assertEqual(rows[0]['boundary'],12)
+        self.assertEqual(rows[0]['entry'],13.1)
+        self.assertEqual(candidates(points[:-1],BAR_MS),rows[1:])
+        self.assertEqual(candidates(points[:4]+[dict(points[4],partial=True),points[5]],BAR_MS),[])
+        self.assertEqual(candidates(points[:4]+[dict(points[4],gap=True),points[5]],BAR_MS),[])
+
+    def test_brooks_has_a_standalone_page_and_cached_query(self):
+        radar = Mock(catalog={'BTCUSDT':dict(key='SPOT:BTCUSDT',coin='SPOT:BTC',symbol='BTC',pair='BTCUSDT',quote='USDT')},
+                     prefs={'watched':['BTCUSDT']},lock=threading.Lock())
+        radar.market_detail.return_value = {'chart':{'points':[]}}
+        request = SimpleNamespace(radar=radar,local_host=lambda:'127.0.0.1:8769',reply=Mock(),send_error=Mock(),
+                                  json=Mock(),path='/signals')
+        request.brooks_signals = lambda query: RadarHandler.brooks_signals(request,query)
+        RadarHandler.do_GET(request)
+        self.assertIn('Brooks 开单信号'.encode(),request.reply.call_args.args[0])
+        request.path = '/api/brooks?days=3'
+        RadarHandler.do_GET(request)
+        self.assertEqual(request.json.call_args.args[0]['missing'],['BTCUSDT'])
+        radar.market_detail.assert_called_once_with('BTCUSDT',3)
+
+    def test_brooks_tracking_reads_only_cached_bars_after_cursor(self):
+        after = 9 * BAR_MS
+        with tempfile.TemporaryDirectory() as folder:
+            radar = AlphaRadar(folder,threading.Event())
+            radar.catalog = spot_catalog([dict(baseAsset='BTC',quoteAsset='USDT',symbol='BTCUSDT',
+                                               status='TRADING',isSpotTradingAllowed=True)])
+            store = radar.store
+            candles = [parse_bar([i*BAR_MS,10,11,9,10,1,(i+1)*BAR_MS-1,10,1,0.8,8,0],20*BAR_MS)
+                       for i in range(8,13)]
+            store.save_bars('SPOT:BTCUSDT',candles)
+            request = SimpleNamespace(radar=radar,json=Mock())
+            RadarHandler.brooks_candles(request,f'pair=BTCUSDT&days=3&after={after}')
+            points = request.json.call_args.args[0]['points']
+            self.assertEqual([p['time'] for p in points],[12*BAR_MS,13*BAR_MS])
+            self.assertFalse(points[0]['partial'])
+            self.assertTrue(points[1]['partial'])
 
 
 if __name__=='__main__':
