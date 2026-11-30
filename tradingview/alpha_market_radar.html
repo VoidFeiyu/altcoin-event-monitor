@@ -143,6 +143,7 @@ main{max-width:1380px}.score-value{display:block;font-size:17px;font-weight:650;
 .workspace-tools{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
 .workspace-tools .score-note{margin-left:auto;max-width:500px;padding:5px 10px}.workspace-tools .toolbar{margin:0}
 [data-radar-only="true"] .strategy-only{display:none!important}
+#brooksPanel{border-top:1px solid var(--border);margin-top:14px;padding-top:10px}#brooksPanel summary{cursor:pointer;font-weight:650;color:var(--teal)}#brooksForm{justify-content:flex-start}#brooksForm label{display:flex;align-items:center;gap:6px}#brooksForm input{width:9em;max-width:100%}#brooksPick[aria-pressed="true"]{background:#e6eeec}
 .detail-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .evidence-panel>summary{cursor:pointer;font-weight:650}.evidence-panel[open]>summary{margin-bottom:12px}
 .history-dialog{width:min(940px,calc(100vw - 24px));max-height:90vh;border:1px solid var(--border);border-radius:10px;padding:clamp(12px,2vw,22px);color:var(--ink);background:#fbfdfc}
@@ -233,7 +234,21 @@ main{max-width:1380px}.score-value{display:block;font-size:17px;font-weight:650;
     <p class="small candle-readout" id="candleReadout"></p>
     <p class="small chart-event-readout" id="chartEventReadout" hidden></p>
     <canvas id="detailChart" hidden tabindex="0" aria-label="K 线与信号标记。使用左右方向键查看每根 K 线。" aria-describedby="candleReadout chartEventReadout chartCaption"></canvas>
-    <p class="small" id="chartCaption"></p></section>
+    <p class="small" id="chartCaption"></p>
+    <details id="brooksPanel" hidden>
+      <summary>Brooks 开单信号</summary>
+      <p class="small">手工选定已收盘的信号 K。计划和触价记录保存在当前浏览器。</p>
+      <div class="filters"><button id="brooksPick" type="button" aria-pressed="false">点图选 K</button><span id="brooksCandle" class="small"></span></div>
+      <form id="brooksForm" class="filters">
+        <label>方向 <select id="brooksSide"><option value="long">做多</option><option value="short">做空</option></select></label>
+        <label>入场 <input id="brooksEntry" type="number" step="any" required></label>
+        <label>保护 <input id="brooksStop" type="number" step="any" required></label>
+        <label>目标 <input id="brooksTarget" type="number" step="any" required></label>
+        <button id="brooksSave" type="submit" disabled>保存信号</button>
+      </form>
+      <p id="brooksFeedback" class="small" role="status"></p>
+      <div id="brooksHistory"></div>
+    </details></section>
   <div class="detail-columns"><section class="section"><h2 id="analysisTitle">当前判断与研究评分</h2><div id="detailAnalysis" class="analysis-text"></div><div id="detailScores" class="detail-scores"></div></section>
   <section class="section"><h2 id="levelsTitle">市场参考价位</h2><div id="detailLevels"></div><p class="small" id="levelsHint">历史市场成交参考。</p></section></div>
   <section class="section" id="rulesSection"><h2>逐项证据与判断标准</h2><div id="detailRules" class="table-frame detail-table"></div></section>
@@ -1095,7 +1110,164 @@ const chartCategories=new Map([
   ['ICT',{label:'ICT 信号',color:'#167161'}],
   ['A2',{label:'A2 信号',color:'#9a5a11'}],
   ['异动结构',{label:'异动结构',color:'#87503d'}],
+  ['brooks',{label:'Brooks 开单信号',color:'#725b9b'}],
 ]);
+
+const brooksStorageKey='alpha:brooks-plans:v1';
+const brooksStatuses={pending:'待触发',triggered:'已触价',target:'到目标',stop:'到保护',cancelled:'触发前失效',ambiguous:'同根顺序待核',gap:'开盘越过目标'};
+let brooksContext=null, brooksDraft=null, brooksPicking=false, brooksActive=null;
+
+function readBrooksPlans(){
+  try{
+    const saved=JSON.parse(localStorage.getItem(brooksStorageKey)||'[]');
+    return Array.isArray(saved)?saved.filter(p=>p&&typeof p.id==='string'&&typeof p.market==='string'&&
+      ['long','short'].includes(p.side)&&Object.hasOwn(brooksStatuses,p.status)&&
+      [p.entry,p.stop,p.target,p.signalAt,p.checked,p.interval].every(n=>Number.isFinite(n)&&n>0)):[];
+  }catch{return [];}
+}
+
+function trackBrooksPlan(plan,points){
+  const result={...plan};
+  if(!['pending','triggered'].includes(result.status))return {plan:result,blocked:false};
+  const d=plan.side==='long'?1:-1;
+  const entry=d*plan.entry,stop=d*plan.stop,target=d*plan.target;
+  for(const bar of points){
+    if(bar.time<=result.checked)continue;
+    if(bar.time!==result.checked+plan.interval||bar.gap)return {plan:result,blocked:true};
+    if(bar.partial)return {plan:result,blocked:bar!==points.at(-1)};
+    result.checked=bar.time;
+    if(!(bar.trades>0))continue;
+    const open=d*bar.open, high=d*(d===1?bar.high:bar.low), low=d*(d===1?bar.low:bar.high);
+    let status='';
+    if(result.status==='pending'){
+      if(open<=stop||(high<entry&&low<=stop))status='cancelled';
+      else if(open>=target)status='gap';
+      else if(high>=entry){
+        if(open<entry&&low<=stop)status='ambiguous';
+        else{
+          result.triggeredAt=bar.time;
+          result.fill=d*Math.max(open,entry);
+          result.status='triggered';
+        }
+      }
+    }
+    if(!status&&result.status==='triggered'){
+      if(result.triggeredAt!==bar.time&&open<=stop)status='stop';
+      else if(result.triggeredAt!==bar.time&&open>=target)status='target';
+      else if(low<=stop&&high>=target)status='ambiguous';
+      else if(low<=stop)status='stop';
+      else if(high>=target)status='target';
+    }
+    if(status){result.status=status;result.statusAt=bar.time;break;}
+  }
+  return {plan:result,blocked:false};
+}
+
+function brooksMarket(data){return String(data.market.key||`${marketSource(data.market)}:${data.market.pair}`);}
+
+function brooksChart(data,base){
+  const key=brooksMarket(data), interval=data.chart.interval_minutes*60_000, points=data.chart.points;
+  if(brooksContext?.key!==key||brooksContext?.interval!==interval){
+    brooksDraft=null;brooksActive=null;setBrooksPicking(false);
+    get('brooksForm').reset();get('brooksFeedback').textContent='';
+    get('brooksCandle').textContent='';get('brooksSave').disabled=true;
+  }
+  brooksContext={data,base,key,interval};
+  get('brooksPanel').hidden=false;
+  get('brooksPick').disabled=!points.some(p=>!p.partial&&p.trades>0);
+  const saved=readBrooksPlans(), visible=[];
+  for(const [i,plan] of saved.entries()){
+    if(plan.market!==key||plan.interval!==interval)continue;
+    const tracked=trackBrooksPlan(plan,points);
+    saved[i]=tracked.plan;visible.push(tracked);
+  }
+  if(visible.length){
+    try{localStorage.setItem(brooksStorageKey,JSON.stringify(saved));}
+    catch{get('brooksFeedback').textContent='浏览器未能保存最新触价状态。';}
+  }
+  get('brooksHistory').innerHTML=visible.map(({plan:p,blocked})=>
+    `<p class="small"><button type="button" data-brooks-plan="${escape(p.id)}">${escape(fmtTime(p.signalAt))} · ${p.side==='long'?'多':'空'}</button> `+
+    `${escape(brooksStatuses[p.status])}${blocked?' · 行情缺口':''} · 入 ${num(p.entry)} / 损 ${num(p.stop)} / 目标 ${num(p.target)}`+
+    `${p.triggeredAt?` · 触价 ${escape(fmtTime(p.triggeredAt))} @ ${num(p.fill)}`:''}</p>`).join('');
+  const markers=visible.map(({plan:p})=>({category:'brooks',at:p.signalAt,label:`Brooks ${p.side==='long'?'多':'空'} · ${brooksStatuses[p.status]}`}));
+  const active=visible.find(({plan})=>plan.id===brooksActive)?.plan||visible[0]?.plan;
+  if(!active)return {...base,markers:[...(base.markers||[]),...markers]};
+  const levels=[['计划入场',active.entry,'#256ba1'],['保护',active.stop,'#b84941'],['目标',active.target,'#187b66']]
+    .map(([label,price,color])=>({label,price,color}));
+  const events=[{at:active.signalAt,label:'Brooks 信号 K',color:'#725b9b'}];
+  if(active.triggeredAt)events.push({at:active.triggeredAt,label:'触价',color:'#256ba1'});
+  if(active.statusAt)events.push({at:active.statusAt,label:brooksStatuses[active.status],color:'#8a6536'});
+  return {...base,levels,events:[...(base.events||[]),...events],markers:[...(base.markers||[]),...markers]};
+}
+
+function setBrooksPicking(picking){
+  brooksPicking=picking;
+  const button=get('brooksPick');
+  button.setAttribute('aria-pressed',String(picking));
+  button.textContent=picking?'取消选 K':'点图选 K';
+}
+
+function brooksDefaultEntry(){
+  if(!brooksDraft)return;
+  const side=get('brooksSide').value==='short'?-1:1;
+  const price=side===1?brooksDraft.high:brooksDraft.low;
+  const places=brooksContext.data.chart.points.reduce((max,bar)=>Math.max(max,...[bar.open,bar.high,bar.low,bar.close].map(value=>{
+    const [part,exponent='0']=String(value).split('e');
+    return (part.split('.')[1]?.length||0)-Number(exponent);
+  })),0);
+  const step=10**-places;
+  get('brooksEntry').value=(price+side*step).toFixed(places);
+}
+
+function selectBrooksCandle(){
+  const point=candles.find(bar=>bar.time===candleFocus);
+  if(!brooksPicking||!point||point.partial||!(point.trades>0))return;
+  brooksDraft=point;
+  get('brooksCandle').textContent=`信号 K ${fmtTime(point.time)} · 高 ${num(point.high)} / 低 ${num(point.low)}`;
+  get('brooksStop').value='';get('brooksTarget').value='';
+  brooksDefaultEntry();setBrooksPicking(false);
+  get('brooksSave').disabled=false;
+  get('brooksFeedback').textContent='入场参考按行情显示精度外移一格，可按实际报价步长修改。';
+}
+
+function redrawBrooks(focus){
+  const {data,base}=brooksContext;
+  showCandles(data.chart,data.market.quote,brooksChart(data,base));
+  if(focus>=data.chart.actual_first_ms&&focus<=data.chart.actual_last_ms)resetChart(focus);
+}
+
+get('brooksPick').onclick=()=>{
+  setBrooksPicking(!brooksPicking);
+  get('brooksFeedback').textContent=brooksPicking?'点一根有成交的完整 K 线，或用方向键选择后按 Enter。':'';
+  if(brooksPicking)chartCanvas.focus();
+};
+get('brooksSide').onchange=brooksDefaultEntry;
+get('brooksForm').onsubmit=event=>{
+  event.preventDefault();
+  if(!brooksDraft||!brooksContext)return;
+  const {key,interval}=brooksContext,side=get('brooksSide').value;
+  const d=side==='long'?1:-1;
+  const [entry,stop,target]=['brooksEntry','brooksStop','brooksTarget'].map(id=>Number(get(id).value));
+  const feedback=get('brooksFeedback');
+  if(![entry,stop,target].every(n=>Number.isFinite(n)&&n>0)||d*(entry-stop)<=0||d*(target-entry)<=0||
+      d*(entry-(d===1?brooksDraft.high:brooksDraft.low))<=0){
+    feedback.textContent='入场须在信号 K 外，保护与目标须在入场价的两侧。';return;
+  }
+  const signalAt=brooksDraft.time,id=JSON.stringify([key,interval,signalAt,side]);
+  const plans=readBrooksPlans();
+  if(plans.some(p=>p.id===id)){feedback.textContent='这根 K 已保存同方向信号。';return;}
+  try{
+    localStorage.setItem(brooksStorageKey,JSON.stringify([{id,market:key,interval,signalAt,checked:signalAt,side,entry,stop,target,status:'pending'},...plans]));
+  }catch{feedback.textContent='浏览器未能保存该信号。';return;}
+  brooksActive=id;brooksDraft=null;get('brooksSave').disabled=true;
+  feedback.textContent='已保存开单信号。';redrawBrooks(signalAt);
+};
+get('brooksHistory').onclick=event=>{
+  const id=event.target.closest('[data-brooks-plan]')?.dataset.brooksPlan;
+  if(!id||!brooksContext)return;
+  const picked=readBrooksPlans().find(p=>p.id===id);
+  if(picked){brooksActive=id;redrawBrooks(picked.signalAt);}
+};
 
 function categoryMarkers(records,alerts){
   return [
@@ -1333,7 +1505,10 @@ chartCanvas.onpointermove=event=>{
   selectCandleAtPointer(event);
 };
 function endChartDrag(){dragging=null;chartCanvas.classList.remove('dragging');}
-chartCanvas.onpointerup=endChartDrag;
+chartCanvas.onpointerup=()=>{
+  if(dragging&&!dragging.moved)selectBrooksCandle();
+  endChartDrag();
+};
 chartCanvas.onlostpointercapture=endChartDrag;
 chartCanvas.onpointercancel=endChartDrag;
 chartCanvas.onpointerleave=()=>{if(candleFocus!==null){candleFocus=null;drawCandles();}};
@@ -1349,6 +1524,7 @@ get('chartZoomOut').onclick=()=>zoomFromControl(4/3);
 get('chartReset').onclick=()=>resetChart();
 get('chartSignal').onclick=()=>resetChart(chartAnnotations.focus);
 chartCanvas.onkeydown=event=>{
+  if(event.key==='Enter'&&brooksPicking){event.preventDefault();selectBrooksCandle();return;}
   if(!candles.length||!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
   event.preventDefault();
   const found=candles.findIndex(point=>point.time===candleFocus);
@@ -1457,7 +1633,7 @@ function renderDetail(data,markers=categoryMarkers([],data.alerts)){
   const focus=focused&&focused.bar_ms>=data.chart.actual_first_ms&&focused.bar_ms<=data.chart.actual_last_ms?focused.bar_ms:null;
   const category=focus?chartCategories.get(focused.model):null;
   const events=category?[{at:focus,label:'所选'+category.label,color:category.color}]:[];
-  showCandles(data.chart,row.quote,{events,markers,focus});
+  showCandles(data.chart,row.quote,brooksChart(data,{events,markers,focus}));
   get('chartSignal').textContent='跳到预警';
   get('chartCaption').textContent=`${data.chart.interval_minutes} 分钟 K 线 · 绿涨红跌 · 下方为成交额。拖动时间轴，滚轮或 ＋／− 缩放。较淡的 K 线仅含该周期内已保存的数据。`;
   const passed=Object.entries(row.conditions||{}).filter(([key,value])=>value&&(row.core_ready||['A','E'].includes(key))).map(([key])=>names[key]);
@@ -1492,6 +1668,7 @@ function renderDetail(data,markers=categoryMarkers([],data.alerts)){
 }
 
 function renderSignalDetail(data,markers=[]){
+  get('brooksPanel').hidden=true;brooksContext=null;
   renderObservations(null);
   const r=data.signal,q=data.quote;
   const source=data.venue+' USDT 永续';
